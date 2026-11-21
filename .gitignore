@@ -21,3 +21,6 @@ logs/
 
 # Downloaded detection models
 *.pt
+
+# Visual Studio
+.vs/

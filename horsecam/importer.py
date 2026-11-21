@@ -64,6 +64,27 @@ def file_time(path):
     return dt.datetime.fromtimestamp(os.path.getmtime(path)).replace(microsecond=0), "mtime"
 
 
+def already_imported(lib, files, sample=30):
+    """Fingerprint a spread of the card's files and look them up in the catalog,
+    so a card that was already imported is spotted before copying anything.
+    Returns {"sampled": n, "known": n, "cameras": {camera: last imported date}}."""
+    step = max(1, len(files) // sample)
+    picks = files[::step][:sample]
+    out = {"sampled": 0, "known": 0, "cameras": {}}
+    for p in picks:
+        try:
+            sha = _sha1(p)
+        except OSError:
+            continue
+        out["sampled"] += 1
+        row = lib.db.query("SELECT camera, imported FROM photos WHERE sha1=?", (sha,))
+        if row:
+            cam, when = row[0]
+            out["known"] += 1
+            out["cameras"][cam] = max(out["cameras"].get(cam, ""), (when or "")[:10])
+    return out
+
+
 def summarize_card(root, files=None, sample=40):
     """Quick preview: counts, size, and approximate date range (sampled)."""
     files = files if files is not None else scan_card(root)
@@ -269,6 +290,28 @@ def review_name(camera, taken, path):
     IMG_0001 in every folder and after every format."""
     parent = os.path.basename(os.path.dirname(path))
     return f"{camera}_{taken:%Y%m%d_%H%M%S}_{parent}_{os.path.basename(path)}"
+
+
+def _has_photos(folder, depth=3):
+    """True if photos or videos sit within `depth` folder levels of `folder`."""
+    try:
+        entries = list(os.scandir(folder))
+    except OSError:
+        return False
+    for e in entries:
+        if e.is_file() and os.path.splitext(e.name)[1].lower() in IMAGE_EXT | VIDEO_EXT:
+            return True
+    return depth > 0 and any(_has_photos(e.path, depth - 1) for e in entries
+                             if e.is_dir() and not e.name.startswith(("$", "System Volume")))
+
+
+def photo_drive(roots):
+    """Of drives that appeared together (a camera card can show up as two, e.g.
+    E: and F:), the one holding the photos: a DCIM folder first, else any photos."""
+    for root in roots:
+        if os.path.isdir(os.path.join(root, "DCIM")) and _has_photos(os.path.join(root, "DCIM")):
+            return root
+    return next((r for r in roots if _has_photos(r)), None)
 
 
 def removable_drives():

@@ -30,22 +30,34 @@ If the same card was copied twice, the second copy is detected and skipped.
 
 ## Every card swap (~2 months)
 
-1. **Import photos → SD card** — put a card in the reader, *Refresh*, choose which camera it
-   came out of, *Scan card*, then *Import, then find horses*. Photos go to
-   `<camera>\photos\<YYYY-MM>\`. (Or keep copying DCIM folders by hand into the
-   camera folder and press *Index, then find horses* — either works.)
-   Every file is hashed, copied, and re-verified. Files already in the library are
-   skipped, so importing the same card twice — or a card you already copied by hand — is harmless. Nothing on the card is
-   changed. Only format the card (in the camera) after the import says
-   **0 failed**.
-2. **Find horses** — runs automatically after import, or press the button.
-   It can be stopped and resumed; it picks up where it left off.
-3. **Review** — in each camera folder, open `review\`. Uncertain photos have the
+1. **Insert the card.** HorseCam notices it and scans it: photo count, dates, whether
+   it was already imported, and which camera took it (by comparing the view with each
+   camera's earlier photos).
+2. **Confirm the camera by eye** — the one thing you do. A window shows the card's
+   photos beside each likely camera's photos (the app's best guess first); press
+   *Import as this camera* on the one showing the same place. It only asks again if
+   something looks wrong (dates that don't fit the camera, or a card already imported).
+   If none match, choose the camera on the Import tab and press *Import this card*.
+   **Don't know the camera?** Press *Camera unknown*: the card becomes a new camera
+   `Unknown-1` (then `Unknown-2`, …), checked and charted like any other. When you find
+   out which camera it was, select it on the Cameras tab and press *Unknown camera is…*:
+   its photos move into that camera (renamed, results and review decisions kept) and
+   the unknown camera disappears.
+3. **Everything else is automatic.** Photos are copied to `<camera>\photos\<YYYY-MM>\`
+   and verified, then checked for horses, people and other animals. The *Progress*
+   box on the Import tab says when the **card is safe to format** (right after the
+   copy — no need to wait for the checking). Checking carries on by itself, even if
+   the app is closed and reopened; *Stop* pauses it.
+   Files already in the library are skipped, so importing the same card twice is
+   harmless. Nothing on the card is changed. (Photos copied into a camera folder by
+   hand: press *Index photos*.)
+4. **Review** — in each camera folder, open `review\`. Uncertain photos have the
    candidate outlined in yellow. Move each into `review\yes` or `review\no`. If
    something in `horses\` isn't a horse, move it to `horses\_not_horse`.
-   Press **Apply my review**.
-   Your decisions override the model everywhere.
-4. **Histograms** — pick a chart, date range and cameras. *Save report* writes every
+   Press **Apply my review** on the Cameras tab.
+   Your decisions override the model everywhere. People and other animals are copied
+   to `<camera>\people\` and `<camera>\other_animals\<kind>\`.
+5. **Histograms** — pick a chart, date range and cameras. *Save report* writes every
    chart as PNG plus CSVs (each horse photo, each visit, hourly counts, per-camera
    summary) into `reports\<date>\`.
 

@@ -1,4 +1,4 @@
-"""Find horses with a YOLO object detector (COCO classes include "horse").
+"""Find horses, people and other animals with a YOLO object detector (COCO classes).
 
 Every image gets one row in `detections` with the best horse confidence, so
 thresholds can be changed later in the Analyze tab without re-running the model.
@@ -6,6 +6,12 @@ thresholds can be changed later in the Analyze tab without re-running the model.
     conf >= horse_conf              -> status "horse"  -> copied to <Cam>/horses/
     review_conf <= conf < horse_conf-> status "review" -> copied (with box) to <Cam>/review/
     conf <  review_conf             -> status "none"
+
+The same pass looks for people and other animals (row in `others`):
+    person      conf >= other_conf  -> copied to <Cam>/people/
+    animal      conf >= other_conf  -> copied to <Cam>/other_animals/<label>/
+COCO has no deer, pig or raccoon, so wildlife can come out as the nearest
+class (a "bear" or "elephant" on the island is usually something else).
 """
 import datetime as dt
 import json
@@ -22,6 +28,8 @@ MODEL_URLS = [  # official Ultralytics release assets, newest first
     "https://github.com/ultralytics/assets/releases/download/v8.3.0/{}",
 ]
 MIN_MODEL_BYTES = 1_000_000   # real weights are 5–110 MB; anything smaller is a broken download
+PERSON = "person"
+ANIMALS = ("bird", "cat", "dog", "sheep", "cow", "elephant", "bear", "zebra", "giraffe")
 
 
 def _remove(path):
@@ -92,13 +100,15 @@ def load_model(name, log=lambda m: None):
 
 
 def make_yolo_predict(settings, log=lambda m: None):
-    """Returns predict(paths) -> list of [[x1,y1,x2,y2,conf], ...] (or None on error)."""
+    """Returns predict(paths) -> per image a list of [x1,y1,x2,y2,conf,label]
+    for horses, people and other animals (or None if the image couldn't be read)."""
     model = load_model(settings["model"], log)
-    horse_ids = [k for k, v in model.names.items() if v == "horse"]
-    if not horse_ids:
+    if "horse" not in model.names.values():
         raise RuntimeError(f"Model {settings['model']} has no 'horse' class.")
-    kw = dict(conf=float(settings["review_conf"]), classes=horse_ids,
-              imgsz=int(settings["imgsz"]), verbose=False)
+    wanted = {"horse", PERSON, *ANIMALS}
+    ids = [k for k, v in model.names.items() if v in wanted]
+    conf = min(float(settings["review_conf"]), float(settings.get("other_conf", 0.4)))
+    kw = dict(conf=conf, classes=ids, imgsz=int(settings["imgsz"]), verbose=False)
     if settings.get("device"):
         kw["device"] = settings["device"]
 
@@ -107,7 +117,9 @@ def make_yolo_predict(settings, log=lambda m: None):
             return []
         xyxy = r.boxes.xyxy.tolist()
         conf = r.boxes.conf.tolist()
-        return [[*map(float, b), float(c)] for b, c in zip(xyxy, conf)]
+        cls = r.boxes.cls.tolist()
+        return [[*map(float, b), float(c), model.names[int(k)]]
+                for b, c, k in zip(xyxy, conf, cls)]
 
     def predict(paths):
         try:
@@ -151,62 +163,117 @@ def _write_review(lib, rel, fname, camera, boxes):
         shutil.copy2(lib.abs(rel), dst)
 
 
+_TODO_SQL = (
+    "FROM photos p LEFT JOIN detections d ON d.photo_id=p.id "
+    "LEFT JOIN others o ON o.photo_id=p.id "
+    "WHERE p.kind='image' AND (d.photo_id IS NULL OR o.photo_id IS NULL)")
+
+
 def pending_count(lib):
+    """Photos not yet checked for horses."""
     return lib.db.scalar(
         "SELECT COUNT(*) FROM photos p LEFT JOIN detections d ON d.photo_id=p.id "
         "WHERE p.kind='image' AND d.photo_id IS NULL")
 
 
+def todo_count(lib):
+    """Photos still needing any check (horses, or people and other animals)."""
+    return lib.db.scalar("SELECT COUNT(*) " + _TODO_SQL)
+
+
+def _copy_to(lib, rel, fname, *parts):
+    d = os.path.join(*parts)
+    os.makedirs(d, exist_ok=True)
+    dst = os.path.join(d, fname)
+    if not os.path.exists(dst):
+        shutil.copy2(lib.abs(rel), dst)
+
+
+def _eta(seconds):
+    m = int(seconds // 60)
+    return "under a minute" if m < 1 else f"about {m} min" if m < 90 else \
+        f"about {m // 60} h {m % 60:02d} min"
+
+
 def run_detection(lib, settings, predict=None, progress=None, stop=None, log=None):
-    """Process every image that has no detection row yet. Resumable."""
+    """Check every image not yet checked for horses, people and other animals.
+    New photos come first; photos only ever checked for horses are caught up
+    after (their horse result is kept).  Resumable."""
     progress = progress or (lambda done, total, msg="": None)
     log = log or (lambda msg: None)
+    rows = lib.db.query(
+        "SELECT p.id, p.rel_path, p.fname, p.camera, d.photo_id IS NOT NULL " + _TODO_SQL +
+        " ORDER BY d.photo_id IS NOT NULL, p.camera, p.taken")
+    stats = {"processed": 0, "horse": 0, "review": 0, "none": 0, "error": 0,
+             "people": 0, "animals": 0}
+    total = len(rows)
+    if not total:
+        return stats
     if predict is None:
         log(f"Loading model {settings['model']} (first run downloads it)…")
         predict = make_yolo_predict(settings, log)
-
-    rows = lib.db.query(
-        "SELECT p.id, p.rel_path, p.fname, p.camera FROM photos p "
-        "LEFT JOIN detections d ON d.photo_id=p.id "
-        "WHERE p.kind='image' AND d.photo_id IS NULL ORDER BY p.camera, p.taken")
     hc, rc = float(settings["horse_conf"]), float(settings["review_conf"])
+    oc = float(settings.get("other_conf", 0.4))
     batch = max(1, int(settings.get("batch", 8)))
-    stats = {"processed": 0, "horse": 0, "review": 0, "none": 0, "error": 0}
-    total = len(rows)
-    log(f"{total} photos to check.")
+    log(f"{total:,} photos to check for horses, people and other animals.")
+    started = dt.datetime.now()
 
     for i in range(0, total, batch):
         if stop is not None and stop.is_set():
-            log("Detection paused — run again to continue where it left off.")
+            log("Checking paused — it carries on where it left off next time.")
             break
         chunk = rows[i:i + batch]
         results = predict([lib.abs(r[1]) for r in chunk])
         now = dt.datetime.now().isoformat(sep=" ", timespec="seconds")
-        for (pid, rel, fname, cam), boxes in zip(chunk, results):
-            if boxes is None:
-                status, best, n = "error", 0.0, 0
-                boxes = []
-            else:
-                best = max((b[4] for b in boxes), default=0.0)
-                n = sum(1 for b in boxes if b[4] >= hc)
-                status = "horse" if best >= hc else "review" if best >= rc else "none"
+        for (pid, rel, fname, cam, had_horse_check), found in zip(chunk, results):
+            found = found if found is not None else None
+            boxes = [b[:5] for b in found or [] if b[5] == "horse"]
+            if not had_horse_check:
+                if found is None:
+                    status, best, n = "error", 0.0, 0
+                else:
+                    best = max((b[4] for b in boxes), default=0.0)
+                    n = sum(1 for b in boxes if b[4] >= hc)
+                    status = "horse" if best >= hc else "review" if best >= rc else "none"
+                try:
+                    if status == "horse":
+                        _copy_horse(lib, rel, fname, cam)
+                    elif status == "review":
+                        _write_review(lib, rel, fname, cam, boxes)
+                except Exception as e:
+                    log(f"Could not copy {fname}: {e}")
+                lib.db.execute(
+                    "INSERT OR REPLACE INTO detections(photo_id,model,horse_conf,n_horses,"
+                    "boxes,status,processed) VALUES(?,?,?,?,?,?,?)",
+                    (pid, settings.get("model", "custom"), best, n,
+                     json.dumps([[round(v, 3) for v in b] for b in boxes]), status, now))
+                stats[status] += 1
+            people = [b[4] for b in found or [] if b[5] == PERSON and b[4] >= oc]
+            animals = {}
+            for b in found or []:
+                if b[5] in ANIMALS and b[4] >= oc:
+                    animals[b[5]] = round(max(animals.get(b[5], 0), b[4]), 3)
             try:
-                if status == "horse":
-                    _copy_horse(lib, rel, fname, cam)
-                elif status == "review":
-                    _write_review(lib, rel, fname, cam, boxes)
+                if people:
+                    _copy_to(lib, rel, fname, lib.cam_dir(cam, "people"))
+                for label in animals:
+                    _copy_to(lib, rel, fname, lib.cam_dir(cam, "other_animals", label))
             except Exception as e:
                 log(f"Could not copy {fname}: {e}")
             lib.db.execute(
-                "INSERT OR REPLACE INTO detections(photo_id,model,horse_conf,n_horses,"
-                "boxes,status,processed) VALUES(?,?,?,?,?,?,?)",
-                (pid, settings.get("model", "custom"), best, n,
-                 json.dumps([[round(v, 3) for v in b] for b in boxes]), status, now))
-            stats[status] += 1
+                "INSERT OR REPLACE INTO others(photo_id,people,person_conf,animals,source,"
+                "checked) VALUES(?,?,?,?,?,?)",
+                (pid, len(people), round(max(people), 3) if people else None,
+                 json.dumps(animals), settings.get("model", "custom"), now))
+            stats["people"] += bool(people)
+            stats["animals"] += bool(animals)
             stats["processed"] += 1
-        progress(min(i + batch, total), total,
-                 f"Checked {min(i + batch, total)}/{total} — horses {stats['horse']}, "
-                 f"review {stats['review']}")
+        done = min(i + batch, total)
+        left = (dt.datetime.now() - started).total_seconds() / done * (total - done)
+        progress(done, total,
+                 f"Checking photos: {done:,} of {total:,} · {_eta(left)} left · horses "
+                 f"{stats['horse']:,}, people {stats['people']:,}, other animals "
+                 f"{stats['animals']:,}")
     return stats
 
 

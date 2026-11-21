@@ -12,11 +12,15 @@ import tkinter.font as tkfont
 
 from . import settings as S
 from .library import Library, find_camera_folders, valid_camera_name
-from . import importer, detector
+from . import importer, detector, locations
+from . import camera_history as CH
+from . import unknown_cameras as UC
+from . import scene
 from . import tooltip
 from . import theme
 from .tooltip import tip, NotebookTips
 from .cameras_tab import CamerasTab
+from .map_tab import MapTab
 
 # Tk's built-in fonts; every label, button, tab, list and text box uses one of these
 NAMED_FONTS = ("TkDefaultFont", "TkTextFont", "TkFixedFont", "TkMenuFont", "TkHeadingFont",
@@ -42,6 +46,9 @@ CHART_HELP = {
     "Day of week":
         "Counts for Monday to Sunday, by camera. Useful for spotting weekly patterns "
         "such as people or traffic disturbing the horses.",
+    "Camera map":
+        "Where each camera is, with a dot sized by its count. Locations come from the "
+        "KMZ loaded on the Cameras tab. Close-together cameras get a zoomed-in panel.",
 }
 
 
@@ -75,6 +82,16 @@ class App(tk.Tk):
         self.geometry(f"{min(int(1100 * k), sw - 40)}x{min(int(760 * k), sh - 80)}")
         self.minsize(min(int(900 * k), sw - 40), min(int(600 * k), sh - 80))
         self.lib = None
+        self.locs = {}             # camera locations (locations.py), per study folder
+        self.history = {"replaced": {}}   # camera replacements (camera_history.py)
+        self.card_dates = None     # (first, last) photo time on the scanned card
+        self.card_match = None     # camera the scanned card's photos strongly match
+        self.card_found = None     # scene.match() result for the scanned card
+        self.card_seen = None      # importer.already_imported() result for the scanned card
+        self.job_kind = None       # what the background job is: "check", "import", …
+        self.user_stopped = False  # Stop pressed: don't restart checking by itself
+        self.card_steps = []       # checklist lines for the last card imported
+        self._known_drives = None  # removable drives seen last time (card insert watch)
         self.q = queue.Queue()
         self.stop = threading.Event()
         self.worker = None
@@ -87,31 +104,31 @@ class App(tk.Tk):
         nb = ttk.Notebook(self)
         nb.pack(fill="both", expand=True, padx=6, pady=6)
         self.tab_import = ttk.Frame(nb)
-        self.tab_detect = ttk.Frame(nb)
         self.tab_analyze = ttk.Frame(nb)
         self.tab_cameras = ttk.Frame(nb)
+        self.tab_map = ttk.Frame(nb)
         self.tab_settings = ttk.Frame(nb)
         nb.add(self.tab_import, text="1. Import photos")
-        nb.add(self.tab_detect, text="2. Find horses")
-        nb.add(self.tab_analyze, text="3. Histograms")
-        nb.add(self.tab_cameras, text="4. Cameras")
+        nb.add(self.tab_analyze, text="2. Histograms")
+        nb.add(self.tab_cameras, text="3. Cameras")
+        nb.add(self.tab_map, text="4. Map")
         nb.add(self.tab_settings, text="Settings")
         self._build_settings()
         self._build_import()
-        self._build_detect()
         self._build_analyze()
         self.cameras = CamerasTab(self, self.tab_cameras)
+        self.map = MapTab(self, self.tab_map)
         nb.bind("<<NotebookTabChanged>>", self._tab_changed)
         self.nb = nb
         NotebookTips(nb, {
-            0: "Bring photos into the study: index folders you already copied, or copy "
-               "a new SD card into the right camera folder.",
-            1: "Run the horse detector on photos that haven't been checked yet, and apply "
-               "your manual review decisions.",
-            2: "Charts of when horses show up (by hour, day, camera) and saving reports "
+            0: "Bring in a new SD card: insert it, confirm the camera, and the app copies "
+               "the photos and checks them for horses, people and other animals.",
+            1: "Charts of when horses show up (by hour, day, camera) and saving reports "
                "with CSV files.",
-            3: "Statistics for each camera, and its first and last horse photo with "
-               "date and time.",
+            2: "Statistics for each camera, its first and last horse photo, and applying "
+               "your review of uncertain photos.",
+            3: "Where each camera is, over a satellite image, with dots sized by horse "
+               "activity.",
             4: "Study folder, camera names and detection options. Press 'Save settings' "
                "after changing anything here.",
         })
@@ -120,6 +137,8 @@ class App(tk.Tk):
         if not self.lib:
             nb.select(self.tab_settings)
         self.after(100, self._poll)
+        self.after(3000, self._watch_cards)
+        self.after(3000, self._auto_check)      # finish anything left from last time
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _text_scale(self):
@@ -170,8 +189,16 @@ class App(tk.Tk):
         ttk.Label(self.header, text="HorseCam", style="Header.TLabel").pack(side="left")
         ttk.Label(self.header, text="   trail-cam horse attendance",
                   style="HeaderSub.TLabel").pack(side="left", pady=(6, 0))
+        self.header_date = ttk.Label(self.header, style="HeaderSub.TLabel")
+        self.header_date.pack(side="right", pady=(6, 0))
+        self._tick_header_date()
         if self.th:
             self.header.pack(fill="x", side="top")
+
+    def _tick_header_date(self):
+        """Today's date on the right of the header; re-checked each minute so it rolls over at midnight."""
+        self.header_date.configure(text=dt.date.today().strftime("%A, %d %B %Y"))
+        self.after(60_000, self._tick_header_date)
 
     def apply_theme(self, name):
         self.th = theme.apply(self, name)
@@ -190,6 +217,13 @@ class App(tk.Tk):
             self.update_chart()
         elif self.nb.select() == str(self.tab_cameras):
             self.cameras.refresh()
+        elif self.nb.select() == str(self.tab_map):
+            self.map.refresh()
+
+    def show_camera(self, cam):
+        """Switch to the Cameras tab with `cam` selected."""
+        self.cameras.select(cam)
+        self.nb.select(self.tab_cameras)     # its refresh keeps the selection
 
     # ------------------------------------------------------------- plumbing
     def _build_status(self):
@@ -202,10 +236,10 @@ class App(tk.Tk):
         tip(self.prog, "Progress of the current job (indexing, importing, detection…).")
         self.status = tk.StringVar(value="Ready.")
         tip(ttk.Label(row, textvariable=self.status), "What the app is doing right now.").pack(side="left")
-        self.btn_stop = ttk.Button(row, text="Stop", command=self.stop.set, state="disabled")
+        self.btn_stop = ttk.Button(row, text="Stop", command=self._stop_pressed, state="disabled")
         self.btn_stop.pack(side="right")
         tip(self.btn_stop, "Stop the running job safely. Work done so far is kept — indexing, "
-                           "import and detection pick up where they left off next time.")
+                           "import and checking pick up where they left off next time.")
         self.logbox = tk.Text(bar, height=5, wrap="word", state="disabled")
         theme.style_text(self.logbox, self.th)
         self.logbox.pack(fill="x", pady=(4, 0))
@@ -253,10 +287,11 @@ class App(tk.Tk):
     def busy(self):
         return self.worker is not None and self.worker.is_alive()
 
-    def run_bg(self, fn, done=None, label="Working…"):
+    def run_bg(self, fn, done=None, label="Working…", kind="other"):
         if self.busy():
             messagebox.showinfo("HorseCam", "Another job is still running.")
             return
+        self.job_kind = kind
         self.stop.clear()
         self.btn_stop.configure(state="normal")
         self.status.set(label)
@@ -273,7 +308,36 @@ class App(tk.Tk):
 
     def _job_finished(self):
         self.btn_stop.configure(state="disabled")
+        self.job_kind = None
         self.refresh_counts()
+        self.after(500, self._auto_check)
+
+    def _stop_pressed(self):
+        self.user_stopped = True
+        self.stop.set()
+
+    def _when_free(self, fn):
+        """Run fn now, or as soon as background photo checking has paused for it.
+        Card work comes first; checking carries on by itself afterwards."""
+        self._holding = True          # keep _auto_check off while fn (and its dialogs) runs
+        if not self.busy():
+            try:
+                fn()
+            finally:
+                self._holding = False
+        elif self.job_kind == "check":
+            self.stop.set()
+            self.status.set("Pausing photo checking for the card…")
+            self.after(200, lambda: self._when_free(fn))
+        else:
+            self._holding = False
+            messagebox.showinfo("HorseCam", "Another job is still running.")
+
+    def _auto_check(self):
+        """Check any photos not yet checked, unless the user pressed Stop."""
+        if (self.lib and not self.busy() and not self.user_stopped
+                and not getattr(self, "_holding", False) and detector.todo_count(self.lib)):
+            self.detect()
 
     def need_lib(self):
         if not self.lib:
@@ -282,9 +346,18 @@ class App(tk.Tk):
         return True
 
     def _on_close(self):
-        if self.busy() and not messagebox.askyesno(
-                "HorseCam", "A job is running. Stop it and quit?"):
-            return
+        if self.busy():
+            if self.job_kind == "check":
+                msg = (f"Still checking photos — {self.status.get()}\n\nIf you quit now, it "
+                       "carries on where it left off the next time you open HorseCam.\n\nQuit?")
+            elif self.job_kind == "import":
+                msg = ("A card is being copied. If you quit now, start the import again "
+                       "later (photos already copied are skipped) and don't format the card "
+                       "until it says 0 failed.\n\nQuit?")
+            else:
+                msg = "A job is running. Stop it and quit?"
+            if not messagebox.askyesno("HorseCam", msg, icon="warning"):
+                return
         self.stop.set()
         if self.worker:
             self.worker.join(timeout=5)
@@ -433,21 +506,35 @@ class App(tk.Tk):
         self.status.set("Settings saved.")
 
     def _cameras_changed(self):
-        self.cam_combo["values"] = self.s["cameras"]
+        self._refresh_cam_combo()
         self.v["cameras"].set(", ".join(self.s["cameras"]))
         self.v["library"].set(self.s["library"])
         self._rebuild_cam_checks()
+        if self.lib:
+            self.locs = locations.load(self.lib, self.s["cameras"])
+
+    def _refresh_cam_combo(self):
+        """Cameras in the field first; replaced ones last (for a final card still to import)."""
+        active = CH.active(self.history, self.s["cameras"])
+        self.cam_combo["values"] = active + [c for c in self.s["cameras"] if c not in active]
+        if CH.is_replaced(self.history, self.cam_var.get()):
+            self.cam_var.set(CH.current(self.history, self.cam_var.get()))
 
     def open_library(self, quiet=False):
         if self.lib:
             self.lib.close()
             self.lib = None
+        self.locs = {}
+        self.history = {"replaced": {}}
         try:
             self.lib = Library(self.s["library"])
             self.log(f"Study folder: {self.lib.root}")
+            self.history = CH.load(self.lib)
+            self.locs = locations.load(self.lib, self.s["cameras"])
         except Exception as e:
             if not quiet:
                 messagebox.showerror("Library", str(e))
+        self._refresh_cam_combo()
         self.refresh_counts()
 
     # --------------------------------------------------------------- import
@@ -462,24 +549,21 @@ class App(tk.Tk):
             "Pick the folder that holds one folder per camera (e.g. D:\\HorseStudy). The "
             "sub-folder names become the camera names, and you'll be offered to index "
             "the photos.").grid(row=1, column=0, sticky="w", **PAD)
-        self.btn_index = ttk.Button(hd, text="Index photos", command=self.index_folders)
+        self.btn_index = ttk.Button(hd, text="Index photos",
+                                    command=lambda: self._when_free(self.index_folders))
         self.btn_index.grid(row=1, column=1, sticky="w", **PAD)
-        tip(self.btn_index, "Catalog the photos already in the camera folders: reads each "
-                            "photo's date and fingerprint. Nothing is copied or moved. Photos "
-                            "already indexed and duplicate copies are skipped. Can be stopped "
-                            "and resumed.")
-        tip(ttk.Button(hd, text="Index, then find horses", style="Accent.TButton",
-                       command=lambda: self.index_folders(then_detect=True)),
-            "Index the camera folders, then go straight on to horse detection for the new "
-            "photos.").grid(row=1, column=2, sticky="w", **PAD)
+        tip(self.btn_index, "Catalog photos you copied into the camera folders yourself: "
+                            "reads each photo's date and fingerprint (nothing is copied or "
+                            "moved), then checks the new ones for horses, people and other "
+                            "animals. Photos already indexed and duplicates are skipped.")
         tip(ttk.Button(hd, text="Open study folder",
                        command=lambda: self.lib and open_folder(self.lib.root)),
-            "Open the study folder in File Explorer.").grid(row=1, column=3, sticky="w", **PAD)
+            "Open the study folder in File Explorer.").grid(row=1, column=2, sticky="w", **PAD)
 
         top = ttk.LabelFrame(f, text="SD card")
         top.pack(fill="x", padx=8, pady=8)
-        card_help = ("The SD card (or any folder of photos) to import from. Removable drives "
-                     "are listed automatically; use Refresh after inserting a card.")
+        card_help = ("The SD card (or any folder of photos) to import from. A card is picked "
+                     "up and scanned by itself when you insert it; use Browse… for a folder.")
         tip(ttk.Label(top, text="Card:"), card_help).grid(row=0, column=0, sticky="e", **PAD)
         self.card_var = tk.StringVar()
         self.card_combo = ttk.Combobox(top, textvariable=self.card_var, width=40)
@@ -494,41 +578,117 @@ class App(tk.Tk):
                     "camera and it drives every chart, so double-check it.")
         tip(ttk.Label(top, text="This card came out of:"), cam_help).grid(
             row=1, column=0, sticky="e", **PAD)
-        self.cam_var = tk.StringVar(value=self.s.get("last_camera", ""))
+        self.cam_var = tk.StringVar()     # filled by the scan, the compare window or you
         self.cam_combo = ttk.Combobox(top, textvariable=self.cam_var, width=14,
                                       values=self.s["cameras"], state="readonly")
         self.cam_combo.grid(row=1, column=1, sticky="w", **PAD)
         tip(self.cam_combo, cam_help)
+        tip(ttk.Button(top, text="Camera unknown…",
+                       command=lambda: self._when_free(self.import_unknown)),
+            "Don't know which camera this card came out of? Import it as a new unknown "
+            "camera (Unknown-1, Unknown-2, …). It's checked and charted like any other "
+            "camera; once you know which camera it was, select it on the Cameras tab and "
+            "press 'Unknown camera is…'.").grid(row=1, column=2, sticky="w", **PAD)
 
         btns = ttk.Frame(top)
-        btns.grid(row=2, column=1, sticky="w", **PAD)
-        tip(ttk.Button(btns, text="Scan card", command=self.scan_card, style="Accent.TButton"),
-            "Count the photos and videos on the card and show their date range. Must be "
-            "done before importing. Nothing on the card is changed.").pack(side="left")
-        self.btn_import = ttk.Button(btns, text="Import to library", command=self.import_card,
-                                     state="disabled")
-        self.btn_import.pack(side="left", padx=8)
+        btns.grid(row=2, column=1, columnspan=3, sticky="w", **PAD)
+        tip(ttk.Button(btns, text="Scan card", command=lambda: self._when_free(self.scan_card)),
+            "Happens by itself when a card is inserted. Counts the photos, shows their dates, "
+            "checks whether the card was already imported, and works out which camera took "
+            "them. Nothing on the card is changed.").pack(side="left")
+        self.btn_compare = ttk.Button(btns, text="Compare photos…", command=self.compare_photos,
+                                      state="disabled")
+        self.btn_compare.pack(side="left", padx=8)
+        tip(self.btn_compare, "Show some of the card's photos beside the closest-looking "
+                              "photos from the likeliest cameras, to confirm the camera by eye. "
+                              "Opens by itself when the app isn't sure.\n(Enabled after the scan.)")
+        # Only shown when the app won't ask by itself: no clear camera, "None of these",
+        # or No to the import question.
+        self.import_row = ttk.Frame(top)
+        self.btn_import = ttk.Button(self.import_row, text="Import this card",
+                                     style="Accent.TButton",
+                                     command=lambda: self._when_free(self.import_card))
+        self.btn_import.pack(side="left")
         tip(self.btn_import, "Copy the card's photos to <study folder>\\<camera>\\photos\\<YYYY-MM>, "
-                             "verifying every file. Photos already in the library are skipped. "
-                             "Only format the card if the import reports 0 failed.\n"
-                             "(Enabled after Scan card.)")
-        self.btn_import_detect = ttk.Button(btns, text="Import, then find horses", style="Accent.TButton",
-                                            command=lambda: self.import_card(then_detect=True),
-                                            state="disabled")
-        self.btn_import_detect.pack(side="left")
-        tip(self.btn_import_detect, "Import the card, then go straight on to horse detection "
-                                    "for the new photos.\n(Enabled after Scan card.)")
+                             "verifying every file, then check them for horses, people and other "
+                             "animals. Photos already in the library are skipped. Format the card "
+                             "only once it says the card is safe to format.")
+        self.import_hint = tk.StringVar()
+        ttk.Label(self.import_row, textvariable=self.import_hint, style="Hint.TLabel").pack(
+            side="left", padx=8)
 
-        self.card_info = tk.StringVar(value="Insert a card and press Scan.")
+        self.card_info = tk.StringVar(value="Insert a card: it's scanned by itself.")
         ttk.Label(f, textvariable=self.card_info, justify="left").pack(anchor="w", padx=14)
-        note = ("Card photos are copied to <study folder>\\<camera>\\photos\\ and verified; nothing "
-                "on the card is changed. Photos already cataloged are skipped,\nso re-importing "
-                "a card (or one you already copied by hand) is safe. After a successful import, "
-                "format the card in the camera.")
-        ttk.Label(f, text=note, style="Hint.TLabel", justify="left").pack(anchor="w", padx=14, pady=8)
+        steps = ttk.LabelFrame(f, text="Progress")
+        steps.pack(fill="x", padx=8, pady=8)
+        self.steps_var = tk.StringVar()
+        tip(ttk.Label(steps, textvariable=self.steps_var, justify="left"),
+            "What has happened to the last card, and whether every photo has been checked "
+            "for horses, people and other animals. Checking carries on by itself, even after "
+            "the app is closed and opened again.").pack(anchor="w", padx=8, pady=4)
+        self.btn_check = ttk.Button(steps, text="Check waiting photos now",
+                                    command=self._check_now)
+        tip(self.btn_check, "Checking was stopped. Press to carry on with the photos still "
+                            "waiting.")
         self.lib_info = tk.StringVar()
         ttk.Label(f, textvariable=self.lib_info, justify="left").pack(anchor="w", padx=14, pady=8)
         self.refresh_cards()
+
+    def show_import(self, hint=None):
+        """Show 'Import this card' with why it's there; hint=None hides it."""
+        if hint is None:
+            self.import_row.grid_remove()
+        else:
+            self.import_hint.set(hint)
+            self.import_row.grid(row=3, column=1, columnspan=3, sticky="w", **PAD)
+
+    def _check_now(self):
+        self.user_stopped = False
+        self._auto_check()
+
+    def _update_steps(self):
+        """Checklist for the last card plus where photo checking stands."""
+        lines = list(self.card_steps)
+        if self.lib:
+            todo = detector.todo_count(self.lib)
+            if self.busy() and self.job_kind == "check":
+                lines.append("◐ Checking photos for horses, people and other animals "
+                             "(progress below)")
+            elif todo and self.user_stopped:
+                lines.append(f"‖ {todo:,} photos waiting to be checked — stopped")
+            elif todo:
+                lines.append(f"◐ {todo:,} photos waiting to be checked — starting by itself")
+            else:
+                lines.append("✓ Every photo has been checked for horses, people and other "
+                             "animals")
+            show = bool(todo) and self.user_stopped and not self.busy()
+            if show and not self.btn_check.winfo_ismapped():
+                self.btn_check.pack(anchor="w", padx=8, pady=(0, 6))
+            elif not show and self.btn_check.winfo_ismapped():
+                self.btn_check.pack_forget()
+        self.steps_var.set("\n".join(lines))
+
+    def _watch_cards(self):
+        """Scan a card as soon as it's inserted."""
+        try:
+            drives = {r for r, _ in importer.removable_drives()}
+        except Exception:
+            drives = set()
+        new = drives - self._known_drives if self._known_drives is not None else set()
+        self._known_drives = drives
+        if new and self.lib:
+            self.refresh_cards()
+            vals = list(self.card_combo["values"])
+            root = importer.photo_drive(sorted(new))
+            pick = next((v for v in vals if root and v.startswith(root)), None)
+            if not pick:
+                self.log(f"Card inserted ({', '.join(sorted(new))}) but no photos found on it.")
+            else:
+                self.card_var.set(pick)
+                self.nb.select(self.tab_import)
+                self.log(f"Card inserted: {pick}")
+                self._when_free(self.scan_card)
+        self.after(3000, self._watch_cards)
 
     def choose_study_folder(self):
         if self.busy():
@@ -565,7 +725,7 @@ class App(tk.Tk):
                 "This reads every photo once (no copying). It can be stopped and resumed."):
             self.index_folders()
 
-    def index_folders(self, then_detect=False):
+    def index_folders(self):
         if not self.need_lib():
             return
         lib, cams = self.lib, [c for c in self.s["cameras"]
@@ -593,16 +753,16 @@ class App(tk.Tk):
             if t["failed"]:
                 messagebox.showwarning("Index", f"{t['failed']} files could not be read. "
                                        "See the logs folder.")
-            if then_detect and not self.stop.is_set():
-                self.after(200, self.detect)
 
-        self.run_bg(job, done, "Indexing…")
+        self.user_stopped = False        # new photos: let checking start by itself
+        self.run_bg(job, done, "Indexing…", kind="index")
 
     def refresh_cards(self):
         drives = importer.removable_drives()
         self.card_combo["values"] = [f"{r}  {lbl}".strip() for r, lbl in drives]
         if drives and not self.card_var.get():
-            self.card_var.set(self.card_combo["values"][0])
+            root = importer.photo_drive([r for r, _ in drives]) or drives[0][0]
+            self.card_var.set(next(v for v in self.card_combo["values"] if v.startswith(root)))
 
     def _browse_card(self):
         d = filedialog.askdirectory(title="Choose the SD card (or a folder of photos)")
@@ -611,8 +771,8 @@ class App(tk.Tk):
 
     def _card_root(self):
         v = self.card_var.get().strip()
-        if len(v) >= 3 and v[1:3] == ":\\":
-            return v[:3], v[3:].strip()
+        if len(v) >= 3 and v[1:3] == ":\\" and (len(v) == 3 or v[3].isspace()):
+            return v[:3], v[3:].strip()          # a drive from the list: "E:\  LABEL"
         return v, os.path.basename(v.rstrip("\\/"))
 
     def scan_card(self):
@@ -620,47 +780,177 @@ class App(tk.Tk):
         if not root or not os.path.isdir(root):
             messagebox.showwarning("Scan", "Choose a card or folder first.")
             return
-        self.btn_import.configure(state="disabled")
-        self.btn_import_detect.configure(state="disabled")
+        self.show_import(None)
+        self.cam_var.set("")              # never carry the last card's camera over
+        self.card_match = None
+
+        lib, cams, history = self.lib, list(self.s["cameras"]), self.history
 
         def job():
             files = importer.scan_card(root)
-            return files, importer.summarize_card(root, files)
+            info = importer.summarize_card(root, files)
+            found = seen = None
+            if lib:
+                self.progress(0, 1, "Checking whether this card was already imported…")
+                seen = importer.already_imported(lib, files)
+                self.progress(0, 1, "Checking which camera took these photos…")
+                found = scene.match(scene.card_sample(files),
+                                    scene.build_refs(lib, cams, history))
+            return files, info, found, seen
 
         def done(res):
-            files, info = res
+            files, info, found, seen = res
             self.card_files = (root, files)
+            self.card_dates = (info["first"], info["last"])
+            self.card_match = None
+            self.card_found = found
+            self.card_seen = seen
             rng = (f"{info['first']:%Y-%m-%d %H:%M}  →  {info['last']:%Y-%m-%d %H:%M}"
                    if info["first"] else "no EXIF dates found")
             self.card_info.set(f"{root}:  {info['images']} photos, {info['videos']} videos, "
-                               f"{human(info['bytes'])}\nDates (sampled): {rng}")
-            state = "normal" if info["files"] else "disabled"
-            self.btn_import.configure(state=state)
-            self.btn_import_detect.configure(state=state)
+                               f"{human(info['bytes'])}\nDates (sampled): {rng}"
+                               + self._seen_text(seen)
+                               + self._camera_guess_text(found, info["last"]))
+            can_compare = bool(found and found["examples"]["card"])
+            self.btn_compare.configure(state="normal" if can_compare else "disabled")
             self.status.set("Scan complete.")
+            done_before = bool(seen and seen["sampled"] and seen["known"] == seen["sampled"])
+            if done_before:
+                self.card_steps = ["✓ Nothing new on this card — it was already imported"]
+                self._update_steps()
+            elif not info["files"]:
+                pass
+            elif can_compare and found["level"] in ("strong", "possible"):
+                self.compare_photos()          # always confirm by eye; its button imports
+            elif self.card_match:
+                self.after(300, lambda: self._when_free(self.import_card))
+            else:
+                self.show_import("Choose the camera above, then press Import this card.")
+                if can_compare:
+                    self.compare_photos()      # closest views, in case one is right
 
-        self.run_bg(job, done, "Scanning card…")
+        self.btn_compare.configure(state="disabled")
+        self.run_bg(job, done, "Scanning card…", kind="scan")
 
-    def import_card(self, then_detect=False):
+    def compare_photos(self):
+        if self.card_found and self.card_found["examples"]["card"]:
+            from .compare_window import CompareWindow
+            CompareWindow(self, self.card_found, (self.card_dates or (None, None))[1])
+
+    @staticmethod
+    def _seen_text(seen):
+        """Line saying whether the card's photos are already in the library."""
+        if not seen or not seen["sampled"]:
+            return ""
+        n, k = seen["sampled"], seen["known"]
+        where = ", ".join(f"{c} on {d}" for c, d in sorted(seen["cameras"].items()))
+        if k == n:
+            return (f"\n⚠ Already imported: all {n} sampled photos are in the library "
+                    f"(as {where}). Importing again would copy nothing new.")
+        if k:
+            return (f"\nPartly imported: {k} of {n} sampled photos are already in the "
+                    f"library (as {where}). Only the new photos will be copied.")
+        return f"\nNew card: none of {n} sampled photos are in the library yet."
+
+    def _camera_guess_text(self, found, card_last):
+        """Describe the scene match, pre-select the camera if it's a strong match,
+        and remember the suggestion for the import check."""
+        if not found or not found["ranking"]:
+            return ""
+        level, ranking = found["level"], found["ranking"]
+        cam = scene.suggest(found, self.history, card_last)
+        others = [f"{c} {s:.2f}" for c, s in ranking[1:3]]
+        score = f"score {ranking[0][1]:.2f} vs {', '.join(others)}" if others else ""
+        moved = (f" (same view as {ranking[0][0]}, which was replaced before these photos)"
+                 if cam and cam != ranking[0][0] else "")
+        if level == "strong":
+            self.card_match = cam
+            self.cam_var.set(cam)
+            return (f"\nCamera: looks like  {cam}{moved} — strong match, selected below "
+                    f"({score}).")
+        if level == "possible":
+            return (f"\nCamera: might be  {cam}{moved} — weak match. Compare the photos to "
+                    f"confirm before importing ({score}).")
+        return ("\nCamera: these photos don't look like any known camera (a new site, or a "
+                "camera that was moved?). Choose the camera by hand.")
+
+    def _swap_date_clash(self, cam):
+        """Warning text if the card's photo dates don't fit `cam`'s time in the field."""
+        first, last = self.card_dates or (None, None)
+        if not first:
+            return ""
+        r = self.history["replaced"].get(cam)
+        if r and last.date().isoformat() > r["on"]:
+            return (f"This card has photos up to {last:%Y-%m-%d}, but {cam} was replaced on "
+                    f"{r['on']}. Newer photos probably came from {r['by']}.")
+        old, on = CH.previous(self.history, cam)
+        if old and first.date().isoformat() < on:
+            return (f"This card has photos from {first:%Y-%m-%d}, before {cam} went out on "
+                    f"{on}. They probably came from the camera it replaced, {old}.")
+        return ""
+
+    def import_unknown(self):
+        """Import the scanned card as a new Unknown-<n> camera."""
+        root, _ = self._card_root()
+        if not self.need_lib():
+            return
+        if not self.card_files or self.card_files[0] != root:
+            messagebox.showwarning("Import", "Scan the card first.")
+            return
+        name = UC.next_name(self.lib, self.s["cameras"])
+        if not messagebox.askyesno(
+                "Camera unknown",
+                f"Import {len(self.card_files[1]):,} files from {root}\nas a new unknown camera, "
+                f"{name}, and check them for horses, people and other animals?\n\n"
+                f"{name} shows up on every tab like any other camera. When you know which "
+                "camera it was, select it on the Cameras tab and press 'Unknown camera is…' "
+                "to move its photos there."):
+            return
+        UC.create(self.lib, self.s, name)
+        S.save(self.s)
+        self._cameras_changed()
+        self.log(f"New unknown camera: {name}")
+        self.cam_var.set(name)
+        self.import_card(confirmed=True)
+
+    def import_card(self, confirmed=False):
+        """confirmed: the camera was just confirmed by eye in the compare window (or is
+        a new unknown camera), so only ask again if something looks wrong."""
         if not self.need_lib():
             return
         cam = self.cam_var.get()
         root, label = self._card_root()
         if not cam:
             messagebox.showwarning("Import", "Choose which camera this card came out of.")
+            self.show_import("Choose the camera above, then press Import this card.")
             return
         if not self.card_files or self.card_files[0] != root:
             messagebox.showwarning("Import", "Scan the card first.")
             return
         files = self.card_files[1]
-        if not messagebox.askyesno(
+        clash = self._swap_date_clash(cam)
+        if self.card_match and cam != self.card_match and not UC.is_unknown(cam):
+            clash = (f"These photos look like  {self.card_match}, not {cam}. "
+                     + clash).strip()
+        seen = self.card_seen
+        if seen and seen["sampled"] and seen["known"] == seen["sampled"]:
+            clash = ("This card looks already imported (every sampled photo is in the "
+                     "library), so this will most likely copy nothing. " + clash).strip()
+        if (not confirmed or clash) and not messagebox.askyesno(
                 "Confirm import",
-                f"Import {len(files)} files from {root}\nas camera  {cam}?\n\n"
-                "Double-check the camera — this tag drives every chart."):
+                f"Import {len(files):,} files from {root}\nas camera  {cam}\nand check them "
+                "for horses, people and other animals?\n\n" +
+                (f"⚠ {clash}\n\n" if clash else "") +
+                "Double-check the camera — this tag drives every chart.",
+                icon="warning" if clash else "question"):
+            self.show_import("Correct the camera above if needed, then press Import this card.")
             return
+        self.show_import(None)
         self.s["last_camera"] = cam
         S.save(self.s)
         lib = self.lib
+        self.card_steps = [f"◐ Copying {len(files):,} files from {root} as {cam}…"]
+        self._update_steps()
 
         def job():
             return importer.import_card(lib, root, cam, label, files,
@@ -670,48 +960,31 @@ class App(tk.Tk):
             self.log(f"Import {cam}: {st['copied']} copied ({human(st['bytes'])}), "
                      f"{st['duplicate']} already in library, {st['failed']} failed. "
                      f"Log: {st['log']}")
+            copied = (f"✓ Copied and verified {st['copied']:,} photos as {cam}" +
+                      (f" ({st['duplicate']:,} were already in the library)"
+                       if st["duplicate"] else ""))
             if st["failed"]:
+                self.card_steps = [copied, f"✗ {st['failed']:,} files failed to copy — do NOT "
+                                           f"format this card. See {st['log']}"]
                 messagebox.showwarning(
                     "Import", f"{st['failed']} files failed to copy. Do NOT format this card "
                     f"yet — see the log:\n{st['log']}")
+            elif self.stop.is_set():
+                self.card_steps = [copied, "‖ Import stopped part-way — import the card again "
+                                           "to finish (copied photos are skipped). Don't "
+                                           "format it yet."]
             else:
-                self.status.set(f"Import complete — {st['copied']} new files. Safe to format the card.")
-            if then_detect and not self.stop.is_set():
-                self.after(200, self.detect)
+                self.card_steps = [copied, "✓ Card is safe to format (in the camera)"]
+                self.status.set(f"Import complete — {st['copied']:,} new photos. "
+                                "Safe to format the card.")
+            self._update_steps()
 
-        self.run_bg(job, done, f"Importing {cam}…")
+        self.user_stopped = False        # new photos: let checking start by itself
+        self.run_bg(job, done, f"Importing {cam}…", kind="import")
 
-    # --------------------------------------------------------------- detect
-    def _build_detect(self):
-        f = self.tab_detect
-        self.det_info = tk.StringVar()
-        ttk.Label(f, textvariable=self.det_info, justify="left").pack(anchor="w", padx=14, pady=10)
-        b = ttk.Frame(f)
-        b.pack(anchor="w", padx=10)
-        tip(ttk.Button(b, text="Find horses in new photos", command=self.detect, style="Accent.TButton"),
-            "Run the detection model on every photo not checked yet. Confident horses are "
-            "copied to <camera>\\horses, uncertain ones to <camera>\\review. Can be stopped "
-            "and resumed any time.").pack(side="left", **PAD)
-        tip(ttk.Button(b, text="Open study folder",
-                       command=lambda: self.lib and open_folder(self.lib.root)),
-            "Open the study folder in File Explorer to sort the review and horses "
-            "folders.").pack(side="left", **PAD)
-        tip(ttk.Button(b, text="Apply my review", command=self.apply_review),
-            "Read the photos you moved into review\\yes, review\\no and horses\\_not_horse "
-            "and record them. Your decisions override the model in every chart.").pack(
-            side="left", **PAD)
-        help_ = (
-            "How review works\n"
-            "Each camera folder gets its own horses and review folders:\n"
-            "• <camera>\\horses\\  — photos the model is confident about.  Found a wrong one? "
-            "Move it into <camera>\\horses\\_not_horse\\.\n"
-            "• <camera>\\review\\  — uncertain photos, with the candidate drawn in a yellow box.  "
-            "Move each into <camera>\\review\\yes\\ or \\no\\.\n"
-            "• Press 'Apply my review'. Your calls override the model in every chart.  "
-            "Detection can be stopped and resumed at any time.")
-        ttk.Label(f, text=help_, style="Hint.TLabel", justify="left").pack(anchor="w", padx=14, pady=10)
-
+    # --------------------------------------------------------------- checking
     def detect(self):
+        """Check every photo not yet checked for horses, people and other animals."""
         if not self.need_lib():
             return
         lib, s = self.lib, dict(self.s)
@@ -721,11 +994,14 @@ class App(tk.Tk):
                                           stop=self.stop, log=self.log)
 
         def done(st):
-            self.log(f"Checked {st['processed']}: {st['horse']} horse, {st['review']} to review, "
-                     f"{st['none']} none, {st['error']} unreadable.")
-            self.status.set("Detection finished." if not self.stop.is_set() else "Detection paused.")
+            if st["processed"]:
+                self.log(f"Checked {st['processed']:,} photos: {st['horse']:,} horse, "
+                         f"{st['review']:,} to review, {st['people']:,} with people, "
+                         f"{st['animals']:,} with other animals, {st['error']} unreadable.")
+            self.status.set("Checking paused." if self.stop.is_set() else "All photos checked.")
 
-        self.run_bg(job, done, "Loading model…")
+        self.run_bg(job, done, "Loading the detection model…", kind="check")
+        self._update_steps()
 
     def apply_review(self):
         if not self.need_lib():
@@ -739,7 +1015,7 @@ class App(tk.Tk):
     def refresh_counts(self):
         if not self.lib:
             self.lib_info.set("No study folder yet — use 'Choose study folder…' above.")
-            self.det_info.set("")
+            self._update_steps()
             return
         q = self.lib.db.query
         per_cam = q("SELECT camera, COUNT(*), MIN(taken), MAX(taken) FROM photos "
@@ -748,14 +1024,7 @@ class App(tk.Tk):
         for cam, n, a, b in per_cam:
             lines.append(f"   {cam}: {n:,} photos   {a[:10]} → {b[:10]}")
         self.lib_info.set("\n".join(lines))
-        st = dict(q("SELECT status, COUNT(*) FROM detections GROUP BY status"))
-        pending = detector.pending_count(self.lib)
-        manual = self.lib.db.scalar("SELECT COUNT(*) FROM manual")
-        self.det_info.set(
-            f"Waiting to be checked: {pending:,}\n"
-            f"Horse: {st.get('horse', 0):,}    Review: {st.get('review', 0):,}    "
-            f"No horse: {st.get('none', 0):,}    Unreadable: {st.get('error', 0):,}\n"
-            f"Manual decisions recorded: {manual:,}")
+        self._update_steps()
 
     # -------------------------------------------------------------- analyze
     def _build_analyze(self):
@@ -868,7 +1137,8 @@ class App(tk.Tk):
             return
         unit = self.unit_var.get()
         analysis.draw(self.fig, self.chart_var.get(), analysis.events(horse, visits, unit),
-                      all_cams, unit)
+                      all_cams, unit, locs=self.locs,
+                      satellite=self.s.get("map_satellite", True))
         self.canvas.draw_idle()
         self.summary.set(f"{len(df):,} photos checked · {len(horse):,} horse photos · "
                          f"{len(visits):,} visits")
@@ -883,7 +1153,8 @@ class App(tk.Tk):
             messagebox.showerror("Histograms", f"Check the inputs: {e}")
             return
         unit = self.unit_var.get()
-        out = analysis.save_report(self.lib, df, horse, visits, all_cams, unit)
+        out = analysis.save_report(self.lib, df, horse, visits, all_cams, unit,
+                                   locs=self.locs, satellite=self.s.get("map_satellite", True))
         self.log(f"Report saved: {out}")
         open_folder(out)
 

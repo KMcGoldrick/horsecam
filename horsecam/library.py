@@ -18,7 +18,7 @@ from .db import DB
 
 ROOT_SUBDIRS = ["reports", "logs", "_incoming"]
 # Folders inside a camera folder that are the app's output, never source photos.
-CAM_OUTPUT_DIRS = {"horses", "review"}
+CAM_OUTPUT_DIRS = {"horses", "review", "people", "other_animals"}
 # Top-level folders in the study folder that are not cameras.
 NOT_CAMERAS = set(ROOT_SUBDIRS) | {"System Volume Information", "$RECYCLE.BIN"}
 

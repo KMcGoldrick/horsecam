@@ -4,15 +4,21 @@ import os
 import subprocess
 import sys
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from . import analysis
+from . import analysis, camera_history, locations, unknown_cameras
+from . import settings as S
 from .tooltip import tip
 
 THUMB_W, THUMB_H = 400, 300          # at text size 1.0; grows with the text size
 
 COLUMN_HELP = (
     "One row per camera. Click a row to see its first and last horse photo.\n\n"
+    "• Last upload — the day this camera's photos were last added (card imported or "
+    "folder indexed). Not affected by the From/To dates.\n"
+    "• Last photo — the date of the newest photo this camera took. An old date means "
+    "its latest card hasn't been imported yet, or the camera stopped. Not affected by "
+    "the From/To dates.\n"
     "• Photos / Photo dates / Days w/ photos — every photo in the catalog, its date range, "
     "and how many days the camera took at least one photo (a gap = camera down).\n"
     "• Checked / Waiting — photos the horse detector has / hasn't looked at yet.\n"
@@ -24,7 +30,21 @@ COLUMN_HELP = (
     "• Avg / Longest (min) — length of a visit from first to last photo.\n"
     "• Busiest hour — hour of day with the most visits.\n"
     "• To review — photos in the review folder you haven't decided on yet.\n"
-    "• First / Last horse — date and time of the earliest and latest horse photo.")
+    "• First / Last horse — date and time of the earliest and latest horse photo.\n"
+    "• Latitude / Longitude — from the KMZ loaded with 'Load locations (KMZ)…'.\n"
+    "• Status — in-use, replaced (swapped for a new camera), or unknown (a card whose "
+    "camera isn't known yet; see 'Unknown camera is…'). Click a camera to see "
+    "the swap date above its photos.")
+
+
+REVIEW_HELP = (
+    "Record your review of the model's calls (the 'To review' column shows what's left).\n\n"
+    "• <camera>\\review\\ — uncertain photos, with the candidate in a yellow box. Move "
+    "each into review\\yes\\ or review\\no\\.\n"
+    "• <camera>\\horses\\ — photos the model is confident about. Found a wrong one? Move "
+    "it into horses\\_not_horse\\.\n"
+    "• Then press this button. Your calls override the model in every chart.\n\n"
+    "'Open camera folder' takes you to the selected camera's folders.")
 
 
 def show_in_folder(path):
@@ -84,6 +104,24 @@ class CamerasTab:
             "study folder's reports folder and open it.").pack(side="left", padx=6, pady=4)
         tip(ttk.Button(b, text="Open camera folder", command=self.open_cam_folder),
             "Open the selected camera's folder in File Explorer.").pack(side="left", padx=6, pady=4)
+        tip(ttk.Button(b, text="Load locations (KMZ)…", command=self.load_locations),
+            "Read camera locations from a Google Earth .kmz or .kml file. A camera gets the "
+            "location of the placemark with the same code, e.g. camera '3E-Seep&Dig-GTMD' "
+            "↔ placemark 'Well 3E'. Load the file again after you change it in Google Earth."
+            ).pack(side="left", padx=6, pady=4)
+        tip(ttk.Button(b, text="Apply my review", command=lambda: app._when_free(app.apply_review)),
+            REVIEW_HELP).pack(
+            side="left", padx=6, pady=4)
+        tip(ttk.Button(b, text="Replace camera…", command=self.replace_camera),
+            "Swapped a camera for a new one? Select the old camera, then enter the new "
+            "camera's last 4 serial characters and the swap date. A new camera folder is made "
+            "(same designator and descriptor, new serial); the old camera's photos stay where "
+            "they are.").pack(side="left", padx=6, pady=4)
+        tip(ttk.Button(b, text="Unknown camera is…", command=self.merge_unknown),
+            "Select an unknown camera (Unknown-1, …), then choose which real camera it was. "
+            "Its photos are moved and renamed into that camera, keeping every horse, people "
+            "and animal result and your review decisions, and the unknown camera is removed."
+            ).pack(side="left", padx=6, pady=4)
         self.note = tk.StringVar()
         ttk.Label(b, textvariable=self.note, style="Hint.TLabel").pack(side="left", padx=12)
 
@@ -164,7 +202,8 @@ class CamerasTab:
             messagebox.showerror("Cameras", f"Check the inputs: {e}")
             return
         keep = self.tree.selection()
-        self.stats = analysis.camera_stats(app.lib, hc, gap, app.s["cameras"], start, end)
+        self.stats = analysis.camera_stats(app.lib, hc, gap, app.s["cameras"], start, end,
+                                           locs=app.locs, history=app.history)
         self.by_cam = {r["camera"]: r for r in self.stats}
         self.tree.delete(*self.tree.get_children())
         for r in self.stats:
@@ -181,6 +220,15 @@ class CamerasTab:
             self.tree.selection_set(sel)
             self.tree.see(sel)
         self.show_detail()
+
+    def select(self, cam):
+        """Show `cam`'s row and its first/last horse photos."""
+        if not self.stats:
+            self.refresh()
+        if cam in self.by_cam:
+            self.tree.selection_set(cam)
+            self.tree.see(cam)
+            self.show_detail()
 
     def _on_resize(self, _e=None):
         if self._resize_job:
@@ -199,7 +247,9 @@ class CamerasTab:
     def show_detail(self):
         cam = self.selected()
         r = self.by_cam.get(cam)
-        self.detail.configure(text=f"{cam} — first and last horse photo" if cam
+        swap = cam and camera_history.swap_text(self.app.history, cam)
+        self.detail.configure(text=(f"{cam} — first and last horse photo" +
+                                    (f"   ({swap})" if swap else "")) if cam
                               else "First and last horse photo")
         for key, card in self.cards.items():
             p = r and r[key]
@@ -282,6 +332,167 @@ class CamerasTab:
             d = self.app.lib.cam_dir(cam)
             if os.path.isdir(d):
                 open_file(d)
+
+    def load_locations(self):
+        app = self.app
+        if not app.need_lib():
+            return
+        prev = (app.locs or {}).get("source", "")
+        path = filedialog.askopenfilename(
+            title="Choose the Google Earth file with the camera locations",
+            filetypes=[("Google Earth", "*.kmz *.kml"), ("All files", "*.*")],
+            initialdir=os.path.dirname(prev) if prev else None)
+        if not path:
+            return
+        cams = list(app.s["cameras"])
+        cams += [c for c in app.lib.cameras_in_db() if c not in cams]
+        try:
+            app.locs = locations.import_file(app.lib, path, cams)
+        except Exception as e:
+            messagebox.showerror("Camera locations", f"Couldn't read {path}:\n{e}")
+            return
+        found = app.locs["cameras"]
+        missing = [c for c in cams if c not in found]
+        app.log(f"Camera locations loaded from {path}: {len(found)} of {len(cams)} cameras "
+                f"matched" + (f"; no placemark for {', '.join(missing)}" if missing else ""))
+        if missing:
+            messagebox.showwarning(
+                "Camera locations",
+                f"{len(found)} of {len(cams)} cameras found a location.\n\nNo placemark "
+                f"matched: {', '.join(missing)}\n\nName the placemark with the camera's code "
+                "(e.g. 'Well 3E' for '3E-…') and load the file again.")
+        self.refresh()
+
+    def replace_camera(self):
+        app = self.app
+        if not app.need_lib():
+            return
+        old = self.selected()
+        if not old:
+            messagebox.showinfo("Replace camera", "Select the camera that was replaced first.")
+            return
+        if camera_history.is_replaced(app.history, old):
+            messagebox.showinfo("Replace camera", f"{old} is already marked as replaced "
+                                f"({camera_history.swap_text(app.history, old)}).")
+            return
+        serial = simpledialog.askstring(
+            "Replace camera", f"Replacing  {old}\n\nLast 4 characters of the NEW camera's "
+            "serial number:", parent=self.f)
+        if not serial:
+            return
+        try:
+            new = camera_history.replacement_name(old, serial.strip())
+        except ValueError as e:
+            messagebox.showerror("Replace camera", str(e))
+            return
+        on = simpledialog.askstring(
+            "Replace camera", "Date the new camera went out (YYYY-MM-DD):",
+            initialvalue=dt.date.today().isoformat(), parent=self.f)
+        if not on:
+            return
+        try:
+            on = dt.date.fromisoformat(on.strip()).isoformat()
+        except ValueError:
+            messagebox.showerror("Replace camera", "Enter the date as YYYY-MM-DD.")
+            return
+        if not messagebox.askyesno(
+                "Replace camera",
+                f"{old}  →  {new}\nswapped on {on}\n\n"
+                f"• A new camera folder {new} is made.\n"
+                f"• {old} keeps its photos and is marked as replaced.\n"
+                "• Cards with photos after the swap date should go to the new camera; the "
+                "import will warn if the dates don't fit.\n\nGo ahead?"):
+            return
+        try:
+            camera_history.replace(app.lib, app.history, old, serial.strip(), on)
+        except (ValueError, OSError) as e:
+            messagebox.showerror("Replace camera", str(e))
+            return
+        cams = app.s["cameras"]
+        if new not in cams:
+            cams.insert(cams.index(old) + 1 if old in cams else len(cams), new)
+        S.save(app.s)
+        app._cameras_changed()
+        app.log(f"Camera replaced: {old} → {new} on {on}")
+        self.refresh()
+        self.tree.selection_set(new)
+
+    def merge_unknown(self):
+        app = self.app
+        if not app.need_lib():
+            return
+        unk = self.selected()
+        if not unknown_cameras.is_unknown(unk):
+            messagebox.showinfo("Unknown camera", "Select an unknown camera (Unknown-1, …) in "
+                                "the table first.")
+            return
+        real = [c for c in app.s["cameras"] if not unknown_cameras.is_unknown(c)]
+        q = app.lib.db.query
+        n, first, last = q("SELECT COUNT(*), MIN(taken), MAX(taken) FROM photos WHERE camera=?",
+                           (unk,))[0]
+        target = self._ask_camera(unk, real, n, first, last)
+        if not target:
+            return
+        overlap = app.lib.db.scalar(
+            "SELECT COUNT(*) FROM photos WHERE camera=? AND taken BETWEEN ? AND ?",
+            (target, first, last)) if n else 0
+        warn = (f"\n\n⚠ {target} already has {overlap:,} photos from the same days "
+                f"({(first or '')[:10]} → {(last or '')[:10]}). One camera can't take two "
+                "sets of photos at once, so check this is the right camera."
+                if overlap else "")
+        if not messagebox.askyesno(
+                "Unknown camera",
+                f"Move all {n:,} photos of {unk} into {target}?\n\n"
+                f"• Files move to {target}\\photos\\… and are renamed {target}_…\n"
+                "• Horse, people and animal results and your review decisions are kept.\n"
+                f"• {unk} is removed afterwards." + warn,
+                icon="warning" if overlap else "question"):
+            return
+        lib = app.lib
+
+        def job():
+            return unknown_cameras.merge(lib, unk, target, app.progress, app.stop, app.log)
+
+        def done(st):
+            app.log(f"{unk} → {target}: {st['moved']:,} photos moved, {st['failed']} failed. "
+                    f"Log: {st['log']}")
+            if st["failed"]:
+                messagebox.showwarning("Unknown camera", f"{st['failed']} photos could not be "
+                                       f"moved; {unk} is kept for now. See:\n{st['log']}")
+            elif not lib.db.scalar("SELECT COUNT(*) FROM photos WHERE camera=?", (unk,)):
+                app.s["cameras"] = [c for c in app.s["cameras"] if c != unk]
+                S.save(app.s)
+                app._cameras_changed()
+            self.refresh()
+            self.select(target)
+
+        app._when_free(lambda: app.run_bg(job, done, f"Moving {unk} into {target}…",
+                                          kind="merge"))
+
+    def _ask_camera(self, unk, cams, n, first, last):
+        """Small dialog: which real camera was `unk`?  Returns the name or None."""
+        d = tk.Toplevel(self.f)
+        d.title("Unknown camera is…")
+        d.transient(self.f.winfo_toplevel())
+        d.resizable(False, False)
+        box = ttk.Frame(d, padding=14)
+        box.pack(fill="both", expand=True)
+        ttk.Label(box, text=f"{unk}:  {n:,} photos,  {(first or '–')[:10]} → {(last or '–')[:10]}"
+                  "\n\nWhich camera took these photos?", justify="left").pack(anchor="w")
+        var = tk.StringVar()
+        ttk.Combobox(box, textvariable=var, values=cams, state="readonly", width=28).pack(
+            anchor="w", pady=10)
+        out = []
+        row = ttk.Frame(box)
+        row.pack(anchor="e")
+        ttk.Button(row, text="Cancel", command=d.destroy).pack(side="right")
+        ttk.Button(row, text="OK", style="Accent.TButton",
+                   command=lambda: var.get() and (out.append(var.get()), d.destroy())).pack(
+            side="right", padx=8)
+        d.bind("<Escape>", lambda e: d.destroy())
+        d.grab_set()
+        d.wait_window()
+        return out[0] if out else None
 
     def save_csv(self):
         if not self.app.need_lib():

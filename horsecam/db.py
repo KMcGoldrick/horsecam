@@ -39,6 +39,15 @@ CREATE TABLE IF NOT EXISTS dup_paths(   -- files skipped as duplicates when inde
     sha1     TEXT
 );
 
+CREATE TABLE IF NOT EXISTS others(       -- people and other animals, found in the same pass
+    photo_id    INTEGER PRIMARY KEY REFERENCES photos(id),
+    people      INTEGER,   -- person boxes at or above the other threshold
+    person_conf REAL,      -- best person confidence (NULL when taken from folders)
+    animals     TEXT,      -- JSON {label: best confidence} for non-horse animals
+    source      TEXT,      -- model name, or where the result came from
+    checked     TEXT
+);
+
 CREATE TABLE IF NOT EXISTS manual(
     photo_id INTEGER PRIMARY KEY REFERENCES photos(id),
     horse    INTEGER NOT NULL,   -- 1 = horse, 0 = not horse (overrides model)

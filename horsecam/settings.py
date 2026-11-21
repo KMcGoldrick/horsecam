@@ -15,10 +15,12 @@ DEFAULTS = {
     "batch": 8,
     "horse_conf": 0.40,                  # at/above -> horse
     "review_conf": 0.15,                 # between review and horse -> review folder
+    "other_conf": 0.40,                  # people / other animals at or above -> their folders
     "visit_gap_min": 10,                 # photos closer than this = same visit
     "last_camera": "",
     "text_size": 1.3,                    # text scale: 1.0 = original size
     "theme": "Meadow",                   # color theme (see theme.py)
+    "map_satellite": True,               # satellite image behind the camera map
 }
 
 
