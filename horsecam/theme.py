@@ -39,6 +39,11 @@ DEFAULT = "Meadow"
 _classic_theme = None
 
 
+# progress bar once a job has finished (every theme): dark green
+DONE_BAR = "Done.Horizontal.TProgressbar"
+DONE_GREEN = "#1e6b2e"
+
+
 def get(name):
     return THEMES.get(name) or None
 
@@ -53,6 +58,7 @@ def apply(root, name):
 
     if t is None:                                   # Classic
         st.theme_use(_classic_theme)
+        st.configure(DONE_BAR, background=DONE_GREEN)
         st.configure("Accent.TButton")
         st.configure("Hint.TLabel", foreground="#52514e")
         st.configure("Header.TFrame")
@@ -123,6 +129,8 @@ def apply(root, name):
            indicatorbackground=[("selected", acc)], indicatorforeground=[("selected", on_acc)])
     st.configure("Horizontal.TProgressbar", background=acc2, troughcolor=panel,
                  bordercolor=border, lightcolor=acc2, darkcolor=acc2)
+    st.configure(DONE_BAR, background=DONE_GREEN, troughcolor=panel, bordercolor=border,
+                 lightcolor=DONE_GREEN, darkcolor=DONE_GREEN)
     st.configure("Treeview", background=field, fieldbackground=field, foreground=text,
                  bordercolor=border, lightcolor=field, darkcolor=field)
     st.map("Treeview", background=[("selected", acc)], foreground=[("selected", on_acc)])

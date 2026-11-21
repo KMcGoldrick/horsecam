@@ -1,10 +1,13 @@
 """Cameras tab: statistics per camera plus the first and last horse photo."""
 import datetime as dt
+import numbers
 import os
 import subprocess
 import sys
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
+
+import pandas as pd
 
 from . import analysis, camera_history, locations, unknown_cameras
 from . import settings as S
@@ -13,7 +16,8 @@ from .tooltip import tip
 THUMB_W, THUMB_H = 400, 300          # at text size 1.0; grows with the text size
 
 COLUMN_HELP = (
-    "One row per camera. Click a row to see its first and last horse photo.\n\n"
+    "One row per camera. Click a row to see its first and last horse photo. Click a "
+    "column heading to sort by it; click it again to reverse.\n\n"
     "• Last upload — the day this camera's photos were last added (card imported or "
     "folder indexed). Not affected by the From/To dates.\n"
     "• Last photo — the date of the newest photo this camera took. An old date means "
@@ -45,6 +49,28 @@ REVIEW_HELP = (
     "it into horses\\_not_horse\\.\n"
     "• Then press this button. Your calls override the model in every chart.\n\n"
     "'Open camera folder' takes you to the selected camera's folders.")
+
+
+def horse_preview(lib, path, photo_id, w, h):
+    """The photo shrunk to fit w×h, with the model's horse boxes drawn in yellow."""
+    import json
+    from PIL import Image, ImageDraw, ImageOps
+    im = Image.open(path)
+    full = im.size                        # boxes are in full-size pixels
+    im.draft("RGB", (w * 2, h * 2))       # fast reduced JPEG decode
+    im.load()
+    sx, sy = im.size[0] / full[0], im.size[1] / full[1]
+    if im.mode != "RGB":
+        im = im.convert("RGB")
+    row = lib.db.query("SELECT boxes FROM detections WHERE photo_id=?", (photo_id,))
+    boxes = json.loads(row[0][0]) if row and row[0][0] else []
+    dr = ImageDraw.Draw(im)
+    lw = max(2, im.size[0] // 300)
+    for x1, y1, x2, y2, *_ in boxes:
+        dr.rectangle([x1 * sx, y1 * sy, x2 * sx, y2 * sy], outline="#ffd400", width=lw)
+    im = ImageOps.exif_transpose(im)
+    im.thumbnail((w, h))
+    return im
 
 
 def show_in_folder(path):
@@ -99,6 +125,11 @@ class CamerasTab:
         tip(ttk.Button(b, text="Refresh", command=self.refresh, style="Accent.TButton"),
             "Recalculate the statistics with the threshold, visit gap and dates above.").pack(
             side="left", padx=6, pady=4)
+        tip(ttk.Button(b, text="Latest horses…", style="Accent.TButton",
+                       command=self.latest_horses),
+            "Open a window with the newest horse photo from every camera side by side, with "
+            "its date and how long ago it was (whole study, whatever the dates above)."
+            ).pack(side="left", padx=6, pady=4)
         tip(ttk.Button(b, text="Save table (CSV)", command=self.save_csv),
             "Save this table, including the first/last horse photo file names, to the "
             "study folder's reports folder and open it.").pack(side="left", padx=6, pady=4)
@@ -133,8 +164,9 @@ class CamerasTab:
                                  selectmode="browse")
         from tkinter import font as tkfont
         bold = tkfont.nametofont("HCBold")
+        self.sort_key, self.sort_desc = None, False      # None: the usual camera order
         for key, heading, width in analysis.STAT_COLUMNS:
-            self.tree.heading(key, text=heading)
+            self.tree.heading(key, text=heading, command=lambda k=key: self.sort_by(k))
             px = max(self._px(width), bold.measure(heading) + 24)
             self.tree.column(key, width=px, minwidth=40, stretch=False,
                              anchor="w" if key in ("camera", "range") else "e")
@@ -183,6 +215,55 @@ class CamerasTab:
         from tkinter import font as tkfont
         return int(chars * tkfont.nametofont("TkDefaultFont").measure("0") + 16)
 
+    # ------------------------------------------------------------------ sorting
+    @staticmethod
+    def _sort_value(r, key):
+        """The real value behind a cell (numbers and dates, not their text)."""
+        if key == "range":
+            return r["first_photo"]
+        if key in ("first_horse", "last_horse"):
+            h = r["first" if key == "first_horse" else "last"]
+            return h["taken"] if h else None
+        return r.get(key)
+
+    def sort_by(self, key):
+        """Heading click: sort by that column; click again to reverse."""
+        if key == self.sort_key:
+            self.sort_desc = not self.sort_desc
+        else:
+            sample = next((v for v in (self._sort_value(r, key) for r in self.stats)
+                           if v is not None), None)
+            self.sort_key = key
+            self.sort_desc = isinstance(sample, numbers.Real)   # numbers: biggest first
+        self._fill()
+
+    def _fill(self):
+        """Put self.stats in the table, in the chosen order."""
+        rows = list(self.stats)
+        if self.sort_key:
+            def k(r):
+                v = self._sort_value(r, self.sort_key)
+                if v is None or (not isinstance(v, str) and pd.isna(v)):
+                    return None
+                return v.lower() if isinstance(v, str) else v
+            have = [r for r in rows if k(r) is not None]
+            have.sort(key=k, reverse=self.sort_desc)
+            rows = have + [r for r in rows if k(r) is None]      # blanks always last
+            self.stats = rows                                    # CSV follows the table
+        for key, heading, _ in analysis.STAT_COLUMNS:
+            arrow = (" ▼" if self.sort_desc else " ▲") if key == self.sort_key else ""
+            self.tree.heading(key, text=heading + arrow)
+        keep = self.tree.selection()
+        self.tree.delete(*self.tree.get_children())
+        for r in rows:
+            cells = analysis.stat_cells(r)
+            self.tree.insert("", "end", iid=r["camera"],
+                             values=[cells[c[0]] for c in analysis.STAT_COLUMNS])
+        self.tree.configure(height=max(3, min(8, len(rows))))
+        if keep and keep[0] in self.by_cam:
+            self.tree.selection_set(keep[0])
+            self.tree.see(keep[0])
+
     # ------------------------------------------------------------------ data
     def refresh(self):
         app = self.app
@@ -205,12 +286,7 @@ class CamerasTab:
         self.stats = analysis.camera_stats(app.lib, hc, gap, app.s["cameras"], start, end,
                                            locs=app.locs, history=app.history)
         self.by_cam = {r["camera"]: r for r in self.stats}
-        self.tree.delete(*self.tree.get_children())
-        for r in self.stats:
-            cells = analysis.stat_cells(r)
-            self.tree.insert("", "end", iid=r["camera"],
-                             values=[cells[c[0]] for c in analysis.STAT_COLUMNS])
-        self.tree.configure(height=max(3, min(8, len(self.stats))))
+        self._fill()
         tot_h = sum(r["horse_photos"] for r in self.stats)
         tot_v = sum(r["visits"] for r in self.stats)
         self.note.set(f"{len(self.stats)} cameras · {tot_h:,} horse photos · {tot_v:,} visits")
@@ -278,8 +354,7 @@ class CamerasTab:
 
     def _thumb(self, key, path, photo_id):
         try:
-            import json
-            from PIL import Image, ImageDraw, ImageOps, ImageTk
+            from PIL import ImageTk
             k = self.app._text_scale()
             w, h = int(THUMB_W * k), int(THUMB_H * k)
             # shrink to the space left in the window
@@ -293,23 +368,7 @@ class CamerasTab:
                 h = min(h, avail_h)
             if avail_w > 60:
                 w = min(w, avail_w)
-            im = Image.open(path)
-            full = im.size                        # boxes are in full-size pixels
-            im.draft("RGB", (w * 2, h * 2))       # fast reduced JPEG decode
-            im.load()
-            sx, sy = im.size[0] / full[0], im.size[1] / full[1]
-            if im.mode != "RGB":
-                im = im.convert("RGB")
-            row = self.app.lib.db.query("SELECT boxes FROM detections WHERE photo_id=?",
-                                        (photo_id,))
-            boxes = json.loads(row[0][0]) if row and row[0][0] else []
-            dr = ImageDraw.Draw(im)
-            lw = max(2, im.size[0] // 300)
-            for x1, y1, x2, y2, *_ in boxes:
-                dr.rectangle([x1 * sx, y1 * sy, x2 * sx, y2 * sy], outline="#ffd400", width=lw)
-            im = ImageOps.exif_transpose(im)
-            im.thumbnail((w, h))
-            ph = ImageTk.PhotoImage(im)
+            ph = ImageTk.PhotoImage(horse_preview(self.app.lib, path, photo_id, w, h))
             self._imgs[key] = ph
             self.cards[key]["img"].configure(image=ph)
         except Exception as e:                       # unreadable file, PIL missing, …
@@ -493,6 +552,11 @@ class CamerasTab:
         d.grab_set()
         d.wait_window()
         return out[0] if out else None
+
+    def latest_horses(self):
+        if self.app.need_lib():
+            from .latest_window import LatestHorsesWindow
+            LatestHorsesWindow(self.app)
 
     def save_csv(self):
         if not self.app.need_lib():

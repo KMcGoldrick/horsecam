@@ -33,11 +33,16 @@ If the same card was copied twice, the second copy is detected and skipped.
 1. **Insert the card.** HorseCam notices it and scans it: photo count, dates, whether
    it was already imported, and which camera took it (by comparing the view with each
    camera's earlier photos).
-2. **Confirm the camera by eye** — the one thing you do. A window shows the card's
-   photos beside each likely camera's photos (the app's best guess first); press
-   *Import as this camera* on the one showing the same place. It only asks again if
-   something looks wrong (dates that don't fit the camera, or a card already imported).
-   If none match, choose the camera on the Import tab and press *Import this card*.
+2. **Confirm the camera by eye** — the one thing you do, all in one window. It shows the
+   card's photos beside each likely camera's photos (the app's best guess first):
+   - *Import as <camera>* on the row showing the same place;
+   - *Another camera* — pick any camera from the list and *Import*;
+   - *Camera unknown* — see below;
+   - *Not now* (or close the window) — nothing is copied; the Import tab says the card
+     is **not imported yet** with a *Choose camera and import…* button to come back.
+
+   It only asks again if something looks wrong (photos that look like a different
+   camera, dates that don't fit, or a card already imported).
    **Don't know the camera?** Press *Camera unknown*: the card becomes a new camera
    `Unknown-1` (then `Unknown-2`, …), checked and charted like any other. When you find
    out which camera it was, select it on the Cameras tab and press *Unknown camera is…*:
