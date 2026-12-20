@@ -164,7 +164,7 @@ def _scale_bar(ax, x0, x1, y0, y1, on_photo=False):
             ha="center", va="bottom", fontsize=8, color=ink, path_effects=fx, zorder=5)
 
 
-def _draw_map(fig, ev, all_cams, unit, subtitle, locs, satellite=False):
+def _draw_map(fig, ev, all_cams, unit, subtitle, locs, satellite=False, by_location=False):
     ylabel = "Horse visits" if unit == "visits" else "Horse photos"
     placed = {c: locs["cameras"][c] for c in all_cams if c in (locs or {}).get("cameras", {})}
     if not placed:
@@ -179,7 +179,11 @@ def _draw_map(fig, ev, all_cams, unit, subtitle, locs, satellite=False):
     for c, p in placed.items():
         sites.setdefault(p["name"], []).append(c)
 
-    def site_label(cams):             # '2D-ibis-RJOG → J24F'
+    place_name = {c: p["name"] for c, p in placed.items()}
+
+    def site_label(cams):             # '2D-ibis-RJOG → J24F', or 'Well 2D' by location
+        if by_location:
+            return place_name[cams[0]]
         return " → ".join([cams[0]] + [(parse_camera(c) or (c, c, c))[2] for c in cams[1:]])
 
     site_cams = {site_label(cs): cs for cs in sites.values()}
@@ -285,7 +289,8 @@ def _draw_map(fig, ev, all_cams, unit, subtitle, locs, satellite=False):
               fontsize=8, title_fontsize=8.5, labelcolor=INK2, loc="upper left",
               bbox_to_anchor=(0, -0.02), ncol=len(handles), borderpad=0.2,
               handletextpad=1.6, columnspacing=1.8)
-    fig.suptitle(f"Camera locations: {ylabel.lower()} per camera{subtitle}", x=0.01,
+    fig.suptitle(f"Camera locations: {ylabel.lower()} per "
+                 f"{'location' if by_location else 'camera'}{subtitle}", x=0.01,
                  ha="left", color=INK, fontsize=11, fontweight="bold")
     if satellite:
         note = (tiles.ATTRIBUTION if not photo_error else
@@ -309,7 +314,8 @@ def camera_at(fig, px, py, slop_px=8):
     return best[1] if best else None
 
 
-def draw(fig, chart, ev, all_cams, unit, subtitle="", locs=None, satellite=False):
+def draw(fig, chart, ev, all_cams, unit, subtitle="", locs=None, satellite=False,
+         by_location=False):
     """Draw one chart onto a matplotlib Figure."""
     fig.clear()
     fig.camera_hits = []          # map dots: (axes, x, y, marker area, cameras), see camera_at
@@ -319,7 +325,7 @@ def draw(fig, chart, ev, all_cams, unit, subtitle="", locs=None, satellite=False
     cams = [c for c in all_cams if c in set(ev["camera"])]
 
     if chart == "Camera map":
-        _draw_map(fig, ev, all_cams, unit, subtitle, locs, satellite)
+        _draw_map(fig, ev, all_cams, unit, subtitle, locs, satellite, by_location)
         fig.tight_layout()
         return
 

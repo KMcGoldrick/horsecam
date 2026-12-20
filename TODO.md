@@ -2,7 +2,7 @@
 
 Camera names are `designator-descriptor-last4serial`, e.g. `3E-Seep&Dig-GTMD`.
 
-- [ ] Report generation
+- [x] Report generation (Reports tab → Word .docx)
 - [ ] Add new camera
   - [ ] Validate the name against the designator-descriptor-serial pattern; warn on a
         duplicate designator or serial

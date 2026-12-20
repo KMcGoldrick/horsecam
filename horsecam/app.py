@@ -21,6 +21,7 @@ from . import theme
 from .tooltip import tip, NotebookTips
 from .cameras_tab import CamerasTab
 from .map_tab import MapTab
+from .reports_tab import ReportsTab
 
 # Tk's built-in fonts; every label, button, tab, list and text box uses one of these
 NAMED_FONTS = ("TkDefaultFont", "TkTextFont", "TkFixedFont", "TkMenuFont", "TkHeadingFont",
@@ -107,17 +108,20 @@ class App(tk.Tk):
         self.tab_analyze = ttk.Frame(nb)
         self.tab_cameras = ttk.Frame(nb)
         self.tab_map = ttk.Frame(nb)
+        self.tab_reports = ttk.Frame(nb)
         self.tab_settings = ttk.Frame(nb)
         nb.add(self.tab_import, text="1. Import photos")
         nb.add(self.tab_analyze, text="2. Histograms")
         nb.add(self.tab_cameras, text="3. Cameras")
         nb.add(self.tab_map, text="4. Map")
+        nb.add(self.tab_reports, text="5. Reports")
         nb.add(self.tab_settings, text="Settings")
         self._build_settings()
         self._build_import()
         self._build_analyze()
         self.cameras = CamerasTab(self, self.tab_cameras)
         self.map = MapTab(self, self.tab_map)
+        self.reports = ReportsTab(self, self.tab_reports)
         nb.bind("<<NotebookTabChanged>>", self._tab_changed)
         self.nb = nb
         NotebookTips(nb, {
@@ -129,7 +133,9 @@ class App(tk.Tk):
                "your review of uncertain photos.",
             3: "Where each camera is, over a satellite image, with dots sized by horse "
                "activity.",
-            4: "Study folder, camera names and detection options. Press 'Save settings' "
+            4: "Make a Word report: camera map, camera list, which cameras were uploaded "
+               "and when, results for each upload, and totals.",
+            5: "Study folder, camera names and detection options. Press 'Save settings' "
                "after changing anything here.",
         })
 
@@ -219,6 +225,8 @@ class App(tk.Tk):
             self.cameras.refresh()
         elif self.nb.select() == str(self.tab_map):
             self.map.refresh()
+        elif self.nb.select() == str(self.tab_reports):
+            self.reports.refresh()
 
     def show_camera(self, cam):
         """Switch to the Cameras tab with `cam` selected."""

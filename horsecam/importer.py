@@ -21,7 +21,9 @@ from .library import CAM_OUTPUT_DIRS
 
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}
 VIDEO_EXT = {".mp4", ".avi", ".mov", ".mts", ".m4v", ".3gp"}
-SKIP_DIRS = {"System Volume Information", "$RECYCLE.BIN", "LOST.DIR"}
+# TRANSMIT: cellular cameras (e.g. Spypoint) keep small re-encoded copies of photos
+# there for sending; they duplicate photos in DCIM but hash differently.
+SKIP_DIRS = {"System Volume Information", "$RECYCLE.BIN", "LOST.DIR", "TRANSMIT"}
 BUF = 4 * 1024 * 1024
 
 

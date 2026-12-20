@@ -135,6 +135,8 @@ class CamerasTab:
             "study folder's reports folder and open it.").pack(side="left", padx=6, pady=4)
         tip(ttk.Button(b, text="Open camera folder", command=self.open_cam_folder),
             "Open the selected camera's folder in File Explorer.").pack(side="left", padx=6, pady=4)
+        b = ttk.Frame(f)              # second row: managing cameras
+        b.pack(fill="x", padx=8)
         tip(ttk.Button(b, text="Load locations (KMZ)…", command=self.load_locations),
             "Read camera locations from a Google Earth .kmz or .kml file. A camera gets the "
             "location of the placemark with the same code, e.g. camera '3E-Seep&Dig-GTMD' "
@@ -153,6 +155,11 @@ class CamerasTab:
             "Its photos are moved and renamed into that camera, keeping every horse, people "
             "and animal result and your review decisions, and the unknown camera is removed."
             ).pack(side="left", padx=6, pady=4)
+        tip(ttk.Button(b, text="Find unknown locations…", command=self.identify_unknowns),
+            "Work out which location each unknown camera was at: rules out locations whose "
+            "camera was taking its own photos at the time, matches the new card's first photo "
+            "to an old card's last photo, compares the views, and shows the photos side by "
+            "side. Nothing is moved until you confirm.").pack(side="left", padx=6, pady=4)
         self.note = tk.StringVar()
         ttk.Label(b, textvariable=self.note, style="Hint.TLabel").pack(side="left", padx=12)
 
@@ -476,11 +483,11 @@ class CamerasTab:
         self.refresh()
         self.tree.selection_set(new)
 
-    def merge_unknown(self):
+    def merge_unknown(self, unk=None, target=None, after=None):
         app = self.app
         if not app.need_lib():
             return
-        unk = self.selected()
+        unk = unk or self.selected()
         if not unknown_cameras.is_unknown(unk):
             messagebox.showinfo("Unknown camera", "Select an unknown camera (Unknown-1, …) in "
                                 "the table first.")
@@ -489,7 +496,7 @@ class CamerasTab:
         q = app.lib.db.query
         n, first, last = q("SELECT COUNT(*), MIN(taken), MAX(taken) FROM photos WHERE camera=?",
                            (unk,))[0]
-        target = self._ask_camera(unk, real, n, first, last)
+        target = target or self._ask_camera(unk, real, n, first, last)
         if not target:
             return
         overlap = app.lib.db.scalar(
@@ -524,9 +531,16 @@ class CamerasTab:
                 app._cameras_changed()
             self.refresh()
             self.select(target)
+            if after:
+                after()
 
         app._when_free(lambda: app.run_bg(job, done, f"Moving {unk} into {target}…",
                                           kind="merge"))
+
+    def identify_unknowns(self):
+        if self.app.need_lib():
+            from .identify_window import IdentifyWindow
+            IdentifyWindow(self.app)
 
     def _ask_camera(self, unk, cams, n, first, last):
         """Small dialog: which real camera was `unk`?  Returns the name or None."""

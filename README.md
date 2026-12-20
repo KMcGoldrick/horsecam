@@ -48,6 +48,12 @@ If the same card was copied twice, the second copy is detected and skipped.
    out which camera it was, select it on the Cameras tab and press *Unknown camera is…*:
    its photos move into that camera (renamed, results and review decisions kept) and
    the unknown camera disappears.
+   Not sure which it was? *Find unknown locations…* on the Cameras tab lists, for each
+   unknown camera, the locations it could have been at: locations whose camera was taking
+   its own photos at the same time are ruled out, the new card's first photo (a hand on the
+   lens) is matched to the old card's last photo at each location, and the views are
+   compared side by side. It suggests the best overall fit and which location got no new
+   card (not visited); you confirm each one by eye.
 3. **Everything else is automatic.** Photos are copied to `<camera>\photos\<YYYY-MM>\`
    and verified, then checked for horses, people and other animals. The *Progress*
    box on the Import tab says when the **card is safe to format** (right after the
@@ -75,6 +81,27 @@ last horse photo. Click a camera to see its **first and last horse photo** with
 date and time, with buttons to open the photo or show it in File Explorer.
 It uses the horse threshold, visit gap and dates shared with the Histograms tab.
 *Save table (CSV)* writes `reports\camera_stats_<date>.csv`.
+
+## Reports tab
+
+*Create Word report* writes `reports\HorseCam_report_<date>.docx` and opens it (6 pages). Page 1 has
+the camera map (dots sized by photos with horses, labelled by location) and one table,
+a row per location (a camera and its replacement count as one location):
+
+| Location | Uploads | First date | Last date | Photos | % with horses | Photos with horses |
+
+with a total row. A replaced camera is a footnote on its location ("Camera replaced
+2026-10-15"); no serial numbers.
+
+Then one chart per page (5 pages): horses by hour of day, hour of day at each location,
+horses per day, location × hour of day, and horses by day of week. They count photos with
+horses, grouped by location like the table, in the same colours as the map.
+
+Before making the report it checks that nothing is pending: photos still being checked, uncertain photos not reviewed, photos sorted in the review folders but not applied (or sorted as both yes and no), unknown cameras, a scanned card not imported, cameras without a map location, or a job still running. A card import or camera move must finish first; for anything else you can make the report anyway, and a note at its top says how many photos weren't fully processed. The Reports tab shows the same one-line count; hover over it for the details.
+
+An upload is one card import, or photos indexed in place, for one camera. *Uploads
+from / To* limit the report to uploads made on those days (*Latest uploads only* fills
+in the last upload day). The horse threshold and visit gap come from the Histograms tab.
 
 ## Study folder layout
 
@@ -133,4 +160,9 @@ press Stop any time and resume later.
   produced any photo — a camera with a dead battery shows as a gap, not as
   "no horses". If your cameras support a time-lapse photo (e.g. one per hour),
   turning it on gives you a definite uptime record.
+- **TRANSMIT folders are skipped.** Cellular cameras keep small copies of photos in a
+  `TRANSMIT` folder on the card for sending; they duplicate the photos in `DCIM`, so
+  imports ignore them. (1,780 such copies imported on 2026-11-21 were taken out of the
+  catalog on 2026-12-19; the files are in `_removed_transmit_copies`, logged in
+  `logs\remove_transmit_*.csv`.)
 - Back up the whole study folder (including `horsecam.db`) to a second drive.
